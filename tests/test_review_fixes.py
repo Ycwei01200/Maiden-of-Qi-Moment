@@ -383,3 +383,41 @@ def test_vertical_watermark_accepts_large_font_and_many_lines(tmp_path: Path) ->
     for output, expected in ((big, "DRAFT"), (many, "E")):
         with fitz.open(output) as document:
             assert expected in document[0].get_text()
+
+
+# ---- OCR language routing for chi_tra+eng ------------------------------------------
+
+class _FakePage:
+    rect = fitz.Rect(0, 0, 612, 792)
+
+    def __init__(self, chinese_pass_text: str) -> None:
+        self.calls: list[tuple[str, int]] = []
+        self._chinese_pass_text = chinese_pass_text
+
+    def get_textpage_ocr(self, language, dpi, full, tessdata):
+        self.calls.append((language, dpi))
+        return language
+
+    def get_text(self, kind, textpage=None):
+        return self._chinese_pass_text
+
+
+def test_is_chinese_page_ignores_stray_cjk_noise_on_latin_text() -> None:
+    latin = "Next Generation Networking assignment " * 100 + "這是雜訊字元加上更多"
+    assert ocr._is_chinese_page(latin) is False
+    assert ocr._is_chinese_page("這是一頁中文文件 with a few English words") is True
+    assert ocr._is_chinese_page("English words " * 80 + "中文" * 20) is True  # bilingual page, about 3% CJK
+    assert ocr._is_chinese_page("標題") is False  # fewer than the minimum CJK characters
+    assert ocr._is_chinese_page("") is False
+
+
+def test_chi_tra_eng_routes_noisy_latin_page_to_english_model() -> None:
+    page = _FakePage("English " * 300 + "雜訊字元")
+    assert ocr._get_textpage_ocr(page, "chi_tra+eng") == "eng"
+    assert [call[0] for call in page.calls] == ["chi_tra", "eng"]
+
+
+def test_chi_tra_eng_keeps_chinese_model_for_chinese_page() -> None:
+    page = _FakePage("這是一頁中文文件，內容是繁體中文。")
+    assert ocr._get_textpage_ocr(page, "chi_tra+eng") == "chi_tra"
+    assert [call[0] for call in page.calls] == ["chi_tra"]

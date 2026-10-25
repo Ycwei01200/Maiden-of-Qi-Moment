@@ -153,6 +153,17 @@ def ensure_ocr_available(language: str = DEFAULT_LANGUAGE) -> str:
     return language
 
 
+_MIN_CJK_CHARS = 3
+_MIN_CJK_RATIO = 0.02  # Latin-page noise measured near 0.2%; bilingual pages stay above this
+
+
+def _is_chinese_page(text: str) -> bool:
+    """Tell real Chinese text from the stray CJK glyphs chi_tra invents on Latin pages."""
+    visible = len(re.sub(r"\s", "", text))
+    cjk = len(re.findall(r"[㐀-鿿]", text))
+    return cjk >= _MIN_CJK_CHARS and cjk >= visible * _MIN_CJK_RATIO
+
+
 def _get_textpage_ocr(page: Any, language: str = DEFAULT_LANGUAGE, dpi: int = 300) -> Any:
     """Run Tesseract for a single page, reporting dependency failures clearly."""
     language = str(language or DEFAULT_LANGUAGE).strip()
@@ -180,7 +191,7 @@ def _get_textpage_ocr(page: Any, language: str = DEFAULT_LANGUAGE, dpi: int = 30
                 tessdata=str(tessdata),
             )
             chinese_text = page.get_text("text", textpage=chinese_page).strip()
-            if re.search(r"[㐀-鿿]", chinese_text):
+            if _is_chinese_page(chinese_text):
                 return chinese_page
             return page.get_textpage_ocr(
                 language="eng",
