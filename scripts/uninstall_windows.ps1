@@ -1,4 +1,4 @@
-param([switch]$RemoveUserData)
+﻿param([switch]$RemoveUserData)
 
 $ErrorActionPreference = "Stop"
 if (-not $IsWindows -and $env:OS -ne "Windows_NT") { throw "此移除腳本僅支援 Windows。" }

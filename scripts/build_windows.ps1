@@ -1,4 +1,4 @@
-param(
+﻿param(
     [switch]$SkipInstaller,
     [switch]$SkipTests,
     [string]$PythonCommand = "py"
