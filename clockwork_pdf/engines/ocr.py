@@ -12,6 +12,8 @@ import math
 from pathlib import Path
 from typing import Any, Callable
 
+from ._common import output_slot
+
 
 DEFAULT_LANGUAGE = "chi_tra+eng"
 MAX_OCR_PIXELS = 30_000_000
@@ -153,7 +155,6 @@ def ensure_ocr_available(language: str = DEFAULT_LANGUAGE) -> str:
 
 def _get_textpage_ocr(page: Any, language: str = DEFAULT_LANGUAGE, dpi: int = 300) -> Any:
     """Run Tesseract for a single page, reporting dependency failures clearly."""
-    fitz = _fitz()
     language = str(language or DEFAULT_LANGUAGE).strip()
     if not re.fullmatch(r"[A-Za-z0-9_+-]+", language):
         raise ValueError("OCR language must contain Tesseract language codes joined with '+'.")
@@ -179,7 +180,7 @@ def _get_textpage_ocr(page: Any, language: str = DEFAULT_LANGUAGE, dpi: int = 30
                 tessdata=str(tessdata),
             )
             chinese_text = page.get_text("text", textpage=chinese_page).strip()
-            if re.search(r"[\u3400-\u9fff]", chinese_text):
+            if re.search(r"[㐀-鿿]", chinese_text):
                 return chinese_page
             return page.get_textpage_ocr(
                 language="eng",
@@ -201,7 +202,6 @@ def _get_textpage_ocr(page: Any, language: str = DEFAULT_LANGUAGE, dpi: int = 30
 
 def ocr_page_text(page: Any, language: str = DEFAULT_LANGUAGE, dpi: int = 300) -> str:
     """Return OCR text for one PDF page using local Tesseract."""
-    fitz = _fitz()
     textpage = _get_textpage_ocr(page, language, dpi)
     try:
         return page.get_text("text", textpage=textpage, sort=True).strip()
@@ -231,79 +231,73 @@ def run(
     destination.mkdir(parents=True, exist_ok=True)
     output_paths: list[str] = []
 
-    for file_index, input_name in enumerate(inputs):
-        source = Path(input_name)
-        if source.suffix.lower() not in _SUPPORTED_INPUTS:
-            raise ValueError(f"OCR accepts PDF and common image files only: {source.name}")
-        if not source.is_file():
-            raise FileNotFoundError(f"Input file does not exist: {source}")
-        try:
-            document = _open_pdf_or_image(fitz, source)
-        except Exception as exc:
-            raise RuntimeError(f"Could not open PDF '{source.name}': {exc}") from exc
-        if document.is_encrypted:
-            document.close()
-            raise RuntimeError(f"PDF is encrypted and cannot be OCRed without a password: {source.name}")
+    try:
+        for file_index, input_name in enumerate(inputs):
+            source = Path(input_name)
+            if source.suffix.lower() not in _SUPPORTED_INPUTS:
+                raise ValueError(f"OCR accepts PDF and common image files only: {source.name}")
+            if not source.is_file():
+                raise FileNotFoundError(f"Input file does not exist: {source}")
+            try:
+                document = _open_pdf_or_image(fitz, source)
+            except Exception as exc:
+                raise RuntimeError(f"Could not open PDF '{source.name}': {exc}") from exc
+            if document.needs_pass:
+                document.close()
+                raise RuntimeError(f"PDF is encrypted and cannot be OCRed without a password: {source.name}")
 
-        output_path = _unique_path(source, destination, ".pdf" if operation == "ocr_searchable_pdf" else ".txt")
-        try:
-            if operation == "ocr_text":
-                chunks: list[str] = []
-                total_pages = max(1, len(document))
-                for page_index, page in enumerate(document):
-                    native = page.get_text("text", sort=True).strip()
-                    text = native or ocr_page_text(page, language)
-                    chunks.append(f"--- Page {page_index + 1} ---\n{text}" if text else f"--- Page {page_index + 1}: no text recognized ---")
-                    if progress:
-                        done = (file_index + (page_index + 1) / total_pages) / len(inputs)
-                        progress(min(99, int(done * 100)), f"Reading page {page_index + 1} of {source.name}")
-                output_path.write_text("\n\n".join(chunks) + "\n", encoding="utf-8")
-            else:
-                # Add an invisible, searchable OCR layer to pages without native text.
-                # The original page artwork stays intact in the saved PDF.
-                for page_index, page in enumerate(document):
-                    if page.get_text("text").strip():
-                        if progress:
-                            done = (file_index + (page_index + 1) / max(1, len(document))) / len(inputs)
-                            progress(min(99, int(done * 100)), f"Keeping text on page {page_index + 1} of {source.name}")
-                        continue
-                    textpage = _get_textpage_ocr(page, language)
-                    data = page.get_text("dict", textpage=textpage, sort=True)
-                    lines = _text_lines(data)
-                    text = "\n".join(value for _, value, _ in lines).strip()
-                    if text:
-                        _insert_invisible_text(page, lines)
-                    elif _page_has_visual_content(page):
-                        raise RuntimeError(
-                            f"No text was recognized on page {page_index + 1} of '{source.name}'. "
-                            "The original was not changed; check the scan quality or language data."
-                        )
-                    if progress:
-                        done = (file_index + (page_index + 1) / max(1, len(document))) / len(inputs)
-                        progress(min(99, int(done * 100)), f"OCR page {page_index + 1} of {source.name}")
-                document.save(output_path, garbage=4, deflate=True)
-            if not output_path.is_file() or output_path.stat().st_size == 0:
-                raise RuntimeError(f"OCR did not produce a usable output for '{source.name}'.")
-        except Exception:
-            output_path.unlink(missing_ok=True)
-            raise
-        finally:
-            document.close()
+            output_name = f"{source.stem}_searchable.pdf" if operation == "ocr_searchable_pdf" else f"{source.stem}_ocr.txt"
+            try:
+                with output_slot(destination, output_name) as (temp_path, final_path):
+                    if operation == "ocr_text":
+                        chunks: list[str] = []
+                        total_pages = max(1, len(document))
+                        for page_index, page in enumerate(document):
+                            native = page.get_text("text", sort=True).strip()
+                            text = native or ocr_page_text(page, language)
+                            chunks.append(f"--- Page {page_index + 1} ---\n{text}" if text else f"--- Page {page_index + 1}: no text recognized ---")
+                            if progress:
+                                done = (file_index + (page_index + 1) / total_pages) / len(inputs)
+                                progress(min(99, int(done * 100)), f"Reading page {page_index + 1} of {source.name}")
+                        temp_path.write_text("\n\n".join(chunks) + "\n", encoding="utf-8")
+                    else:
+                        # Add an invisible, searchable OCR layer to pages without native text.
+                        # The original page artwork stays intact in the saved PDF.
+                        for page_index, page in enumerate(document):
+                            if page.get_text("text").strip():
+                                if progress:
+                                    done = (file_index + (page_index + 1) / max(1, len(document))) / len(inputs)
+                                    progress(min(99, int(done * 100)), f"Keeping text on page {page_index + 1} of {source.name}")
+                                continue
+                            textpage = _get_textpage_ocr(page, language)
+                            data = page.get_text("dict", textpage=textpage, sort=True)
+                            lines = _text_lines(data)
+                            text = "\n".join(value for _, value, _ in lines).strip()
+                            if text:
+                                _insert_invisible_text(page, lines)
+                            elif _page_has_visual_content(page):
+                                raise RuntimeError(
+                                    f"No text was recognized on page {page_index + 1} of '{source.name}'. "
+                                    "The original was not changed; check the scan quality or language data."
+                                )
+                            if progress:
+                                done = (file_index + (page_index + 1) / max(1, len(document))) / len(inputs)
+                                progress(min(99, int(done * 100)), f"OCR page {page_index + 1} of {source.name}")
+                        document.save(temp_path, garbage=4, deflate=True)
+                    if temp_path.stat().st_size == 0:
+                        raise RuntimeError(f"OCR did not produce a usable output for '{source.name}'.")
+            finally:
+                document.close()
 
-        output_paths.append(str(output_path))
-        if progress:
-            progress(int((file_index + 1) / len(inputs) * 100), f"Finished {source.name}")
+            output_paths.append(str(final_path))
+            if progress:
+                progress(int((file_index + 1) / len(inputs) * 100), f"Finished {source.name}")
+    except Exception:
+        # A failed batch must not leave a partial set of outputs behind.
+        for finished in output_paths:
+            Path(finished).unlink(missing_ok=True)
+        raise
     return output_paths
-
-
-def _unique_path(source: Path, output_dir: Path, extension: str) -> Path:
-    stem = f"{source.stem}_searchable" if extension == ".pdf" else f"{source.stem}_ocr"
-    candidate = output_dir / f"{stem}{extension}"
-    serial = 1
-    while candidate.exists():
-        candidate = output_dir / f"{stem} ({serial}){extension}"
-        serial += 1
-    return candidate
 
 
 def _open_pdf_or_image(fitz: Any, source: Path) -> Any:

@@ -2,18 +2,15 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 from io import BytesIO
-import os
 from pathlib import Path
-import tempfile
-from typing import Callable, Iterator
 
 import fitz
 from PIL import Image, ImageOps
 
+from ._common import Progress, notify as _notify, output_slot as _output_slot, prepare_dir as _prepare_dir
 
-Progress = Callable[[int, str], None] | None
+
 _IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp", ".gif"}
 _FORMAT_EXTENSIONS = {
     "png": ".png",
@@ -42,55 +39,6 @@ OPERATIONS = {
 }
 
 
-def _notify(progress: Progress, percent: int, message: str) -> None:
-    if progress is not None:
-        progress(max(0, min(100, int(percent))), message)
-
-
-def _prepare_dir(output_dir: str) -> Path:
-    if not output_dir:
-        raise ValueError("An output folder is required.")
-    folder = Path(output_dir).expanduser()
-    folder.mkdir(parents=True, exist_ok=True)
-    if not folder.is_dir():
-        raise NotADirectoryError(f"Output folder is not a directory: {folder}")
-    return folder.resolve()
-
-
-@contextmanager
-def _output_slot(output_dir: Path, filename: str) -> Iterator[tuple[Path, Path]]:
-    desired = output_dir / filename
-    stem, suffix = desired.stem, desired.suffix
-    index = 1
-    while True:
-        candidate = desired if index == 1 else output_dir / f"{stem} ({index}){suffix}"
-        try:
-            descriptor = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            os.close(descriptor)
-            final_path = candidate
-            break
-        except FileExistsError:
-            index += 1
-    try:
-        descriptor, temp_name = tempfile.mkstemp(prefix=".clockwork-", suffix=suffix or ".tmp", dir=output_dir)
-    except Exception:
-        final_path.unlink(missing_ok=True)
-        raise
-    os.close(descriptor)
-    temp_path = Path(temp_name)
-    committed = False
-    try:
-        yield temp_path, final_path
-        if not temp_path.is_file():
-            raise RuntimeError("The image operation did not create its output file.")
-        os.replace(temp_path, final_path)
-        committed = True
-    finally:
-        temp_path.unlink(missing_ok=True)
-        if not committed:
-            final_path.unlink(missing_ok=True)
-
-
 def _inputs(inputs: list[str], *, minimum: int = 1, maximum: int | None = None, pdf: bool = False) -> list[Path]:
     if len(inputs) < minimum or (maximum is not None and len(inputs) > maximum):
         expected = f"exactly {minimum}" if maximum == minimum else f"at least {minimum}" if maximum is None else f"between {minimum} and {maximum}"
@@ -114,6 +62,9 @@ def _format(options: dict, default: str | None = None) -> tuple[str, str]:
 
 
 def _require_single_frame(image: Image.Image, path: Path) -> None:
+    if image.format == "MPO":
+        # Phone JPEGs carry extra preview/depth frames; the first frame is the photo.
+        return
     if getattr(image, "n_frames", 1) > 1:
         raise ValueError(f"'{path.name}' contains multiple frames. This operation accepts one-frame images and will not discard frames.")
 
@@ -260,7 +211,7 @@ def _image_compress(inputs: list[str], output_dir: Path, options: dict, progress
             with Image.open(path) as opened:
                 _require_single_frame(opened, path)
                 image = ImageOps.exif_transpose(opened)
-                image_format = opened.format
+                image_format = "JPEG" if opened.format == "MPO" else opened.format
                 if image_format not in {"JPEG", "PNG", "WEBP", "TIFF", "BMP"}:
                     raise ValueError(f"Compression is not supported for {image_format or path.suffix} files; no frames were changed.")
                 output_image = _image_for_format(image, image_format)
@@ -302,6 +253,12 @@ def _images_to_pdf(inputs: list[str], output_dir: Path, options: dict, progress:
                 _require_single_frame(opened, path)
                 image = ImageOps.exif_transpose(opened).copy()
                 image_width, image_height = image.size
+                # An upright baseline JPEG goes into the PDF untouched, avoiding a lossy re-encode.
+                original_jpeg = (
+                    path.read_bytes()
+                    if opened.format == "JPEG" and opened.mode in {"RGB", "L"} and opened.getexif().get(0x0112, 1) == 1
+                    else None
+                )
             if page_size == "a4":
                 page_width, page_height = 595.28, 841.89
             elif page_size == "letter":
@@ -317,10 +274,14 @@ def _images_to_pdf(inputs: list[str], output_dir: Path, options: dict, progress:
                 raise ValueError("The selected margin leaves no usable page area.")
             page = document.new_page(width=page_width, height=page_height)
             page.draw_rect(page.rect, color=None, fill=(1, 1, 1), overlay=False)
-            normalized = _image_for_format(image, "PNG" if "A" in image.getbands() else "JPEG")
-            image_bytes = BytesIO()
-            normalized.save(image_bytes, format="PNG" if "A" in normalized.getbands() else "JPEG", quality=95, optimize=True)
-            page.insert_image(content, stream=image_bytes.getvalue(), keep_proportion=True, overlay=True)
+            if original_jpeg is not None:
+                stream = original_jpeg
+            else:
+                normalized = _image_for_format(image, "PNG" if "A" in image.getbands() else "JPEG")
+                image_bytes = BytesIO()
+                normalized.save(image_bytes, format="PNG" if "A" in normalized.getbands() else "JPEG", quality=95, optimize=True)
+                stream = image_bytes.getvalue()
+            page.insert_image(content, stream=stream, keep_proportion=True, overlay=True)
             _notify(progress, round((index + 1) * 85 / len(paths)), f"Added {path.name}")
         name = f"{paths[0].stem}_images.pdf" if len(paths) == 1 else "images.pdf"
         with _output_slot(output_dir, name) as (temp_path, final_path):

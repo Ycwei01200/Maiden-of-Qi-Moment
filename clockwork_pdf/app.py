@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import importlib.metadata
+import math
 import os
 import sys
 from pathlib import Path
@@ -41,17 +42,9 @@ def _tesseract_report(config: dict[str, Any] | None = None) -> str:
 def _apply_local_ocr_settings(config: dict[str, Any]) -> None:
     executable = config.get("tesseract_cmd") or config.get("tesseract_path") or os.environ.get("CLOCKWORK_TESSERACT")
     tessdata = config.get("tessdata_dir") or os.environ.get("CLOCKWORK_TESSDATA") or os.environ.get("TESSDATA_PREFIX")
-    if _windows():
-        try:
-            import winreg
-
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_QUERY_VALUE) as key:
-                if not executable:
-                    executable, _ = winreg.QueryValueEx(key, "CLOCKWORK_TESSERACT")
-                if not tessdata:
-                    tessdata, _ = winreg.QueryValueEx(key, "CLOCKWORK_TESSDATA")
-        except (ImportError, FileNotFoundError, OSError):
-            pass
+    if _windows() and not (executable and tessdata):
+        executable = executable or _user_environment_value("CLOCKWORK_TESSERACT")
+        tessdata = tessdata or _user_environment_value("CLOCKWORK_TESSDATA")
     if executable:
         os.environ["CLOCKWORK_TESSERACT"] = str(executable)
     if not tessdata:
@@ -67,6 +60,35 @@ def _apply_local_ocr_settings(config: dict[str, Any]) -> None:
         tessdata = _bundled_tessdata_path()
     if tessdata:
         os.environ["CLOCKWORK_TESSDATA"] = str(tessdata)
+
+
+def _user_environment_value(name: str) -> str | None:
+    """Read one value from HKCU\\Environment; a missing value must not hide the others."""
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_QUERY_VALUE) as key:
+            value, _ = winreg.QueryValueEx(key, name)
+    except (ImportError, OSError):
+        return None
+    return value or None
+
+
+def _valid_hold_ms(value: Any, default: int = 800) -> int:
+    """Return a usable hold threshold; hand-edited config values must not stop startup."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return default
+    value = int(value)
+    return value if 1 <= value <= 60_000 else default
+
+
+def _set_checked_silently(action: Any, checked: bool) -> None:
+    """Change a checkable action without re-entering its toggled handler."""
+    was_blocked = action.blockSignals(True)
+    try:
+        action.setChecked(checked)
+    finally:
+        action.blockSignals(was_blocked)
 
 
 def _bundled_tessdata_path() -> Path | None:
@@ -206,7 +228,7 @@ def _run_tray() -> int:
 
     config = integration.load_config()
     _apply_local_ocr_settings(config)
-    threshold = int(config.get("hold_ms", 800))
+    threshold = _valid_hold_ms(config.get("hold_ms", 800))
     if "autostart" not in config:
         config["autostart"] = True
     try:
@@ -323,18 +345,16 @@ def _run_tray() -> int:
             config.update(latest)
         except Exception as exc:
             tray.showMessage("Clockwork PDF", f"無法更新自動啟動設定：{exc}")
-            autostart_action.setChecked(not enabled)
+            _set_checked_silently(autostart_action, not enabled)
 
     def sync_autostart_menu() -> None:
         try:
             actual = bool(integration.autostart_enabled())
-            autostart_action.blockSignals(True)
-            autostart_action.setChecked(actual)
-            autostart_action.blockSignals(False)
+            _set_checked_silently(autostart_action, actual)
             config.update(integration.load_config())
             config["autostart"] = actual
         except Exception:
-            autostart_action.blockSignals(False)
+            pass
 
     def request_quit() -> None:
         worker = getattr(window, "_worker", None)

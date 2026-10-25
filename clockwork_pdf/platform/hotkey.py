@@ -227,7 +227,6 @@ class HoldTabHook:
         self._startup_error: BaseException | None = None
         self._thread_id: int | None = None
         self._actions: deque[HookAction] = deque()
-        self._state_lock = threading.Lock()
         self._native: dict[str, object] | None = None
         self._hook_handle: object | None = None
         self._hook_proc: object | None = None
@@ -293,9 +292,8 @@ class HoldTabHook:
 
     def set_hold_ms(self, hold_ms: int) -> None:
         """Update the threshold; a pending gesture uses the new threshold."""
-        hold_ms = _validate_hold_ms(hold_ms)
-        with self._state_lock:
-            self._machine.set_hold_ms(hold_ms)
+        # The machine just rebinds an int, which is atomic; the hook thread must never wait on a lock.
+        self._machine.set_hold_ms(hold_ms)
 
     def _thread_main(self) -> None:
         try:

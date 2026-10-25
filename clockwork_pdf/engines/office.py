@@ -7,12 +7,16 @@ text and page sequence, while graphics and precise layout may be omitted.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import os
 import platform
+import re
 import zipfile
 from pathlib import Path
 from typing import Any, Callable
+
+from ._common import output_slot
 
 
 OFFICE_EXTENSIONS = [".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx"]
@@ -103,15 +107,6 @@ def _notify(progress: Callable[[int, str], None] | None, percent: int, message: 
         progress(max(0, min(100, int(percent))), message)
 
 
-def _unique_path(source: Path, output_dir: Path, extension: str, suffix: str = "") -> Path:
-    candidate = output_dir / f"{source.stem}{suffix}{extension}"
-    serial = 1
-    while candidate.exists():
-        candidate = output_dir / f"{source.stem}{suffix} ({serial}){extension}"
-        serial += 1
-    return candidate
-
-
 def _validate_inputs(inputs: list[str], output_dir: str) -> tuple[list[Path], Path]:
     if not inputs:
         raise ValueError("Choose at least one input file.")
@@ -138,40 +133,60 @@ def run(
     options = options or {}
 
     results: list[str] = []
-    for index, source in enumerate(sources):
-        _notify(progress, int(index / len(sources) * 100), f"Starting {source.name}")
-        if operation == "office_to_pdf":
-            if source.suffix.lower() not in OFFICE_EXTENSIONS:
-                raise ValueError(f"Office to PDF does not accept {source.suffix or 'this file type'}: {source.name}")
-            output_path = _unique_path(source, destination, ".pdf")
-            _office_to_pdf(source, output_path)
-        elif operation == "office_compress":
-            if source.suffix.lower() not in OOXML_EXTENSIONS:
-                raise ValueError("Lossless Office package recompression supports .docx, .xlsx, and .pptx files.")
-            output_path = _unique_path(source, destination, source.suffix.lower(), "_compressed")
-            _compress_office_package(source, output_path, options.get("compression_preset", "balanced"), progress)
-        elif operation in {"pdf_to_docx", "pdf_to_pptx", "pdf_to_pptx_images", "pdf_to_xlsx"}:
-            if source.suffix.lower() != ".pdf":
-                raise ValueError(f"{operation} accepts PDF files only: {source.name}")
-            extension = {"pdf_to_docx": ".docx", "pdf_to_pptx": ".pptx", "pdf_to_pptx_images": ".pptx", "pdf_to_xlsx": ".xlsx"}[operation]
-            output_path = _unique_path(source, destination, extension)
-            if operation == "pdf_to_docx":
-                _pdf_to_docx(source, output_path, options, progress, index, len(sources))
-            elif operation == "pdf_to_pptx":
-                _pdf_to_pptx_editable(source, output_path, options, progress, index, len(sources))
-            elif operation == "pdf_to_pptx_images":
-                _pdf_to_pptx_images(source, output_path, progress, index, len(sources))
-            else:
-                _pdf_to_xlsx(source, output_path, options, progress, index, len(sources))
-        else:  # pragma: no cover - guarded by OPERATIONS
-            raise ValueError(f"Unsupported Office/PDF operation: {operation}")
-
-        if not output_path.is_file() or output_path.stat().st_size == 0:
-            output_path.unlink(missing_ok=True)
-            raise RuntimeError(f"Conversion did not produce a usable output for '{source.name}'.")
-        results.append(str(output_path))
-        _notify(progress, int((index + 1) / len(sources) * 100), f"Finished {source.name}")
+    try:
+        for index, source in enumerate(sources):
+            _notify(progress, int(index / len(sources) * 100), f"Starting {source.name}")
+            results.append(_convert_one(operation, source, destination, options, progress, index, len(sources)))
+            _notify(progress, int((index + 1) / len(sources) * 100), f"Finished {source.name}")
+    except Exception:
+        # A failed batch must not leave a partial set of outputs behind.
+        for finished in results:
+            Path(finished).unlink(missing_ok=True)
+        raise
     return results
+
+
+def _convert_one(
+    operation: str,
+    source: Path,
+    destination: Path,
+    options: dict,
+    progress: Callable[[int, str], None] | None,
+    index: int,
+    count: int,
+) -> str:
+    suffix = source.suffix.lower()
+    if operation == "office_to_pdf":
+        if suffix not in OFFICE_EXTENSIONS:
+            raise ValueError(f"Office to PDF does not accept {source.suffix or 'this file type'}: {source.name}")
+        name = f"{source.stem}.pdf"
+    elif operation == "office_compress":
+        if suffix not in OOXML_EXTENSIONS:
+            raise ValueError("Lossless Office package recompression supports .docx, .xlsx, and .pptx files.")
+        name = f"{source.stem}_compressed{suffix}"
+    else:
+        if suffix != ".pdf":
+            raise ValueError(f"{operation} accepts PDF files only: {source.name}")
+        extension = {"pdf_to_docx": ".docx", "pdf_to_pptx": ".pptx", "pdf_to_pptx_images": ".pptx", "pdf_to_xlsx": ".xlsx"}[operation]
+        name = f"{source.stem}{extension}"
+
+    with output_slot(destination, name) as (temp_path, final_path):
+        if operation == "office_to_pdf":
+            temp_path.unlink()  # Office COM creates the file itself
+            _office_to_pdf(source, temp_path)
+        elif operation == "office_compress":
+            _compress_office_package(source, temp_path, options.get("compression_preset", "balanced"), progress)
+        elif operation == "pdf_to_docx":
+            _pdf_to_docx(source, temp_path, options, progress, index, count)
+        elif operation == "pdf_to_pptx":
+            _pdf_to_pptx_editable(source, temp_path, options, progress, index, count)
+        elif operation == "pdf_to_pptx_images":
+            _pdf_to_pptx_images(source, temp_path, progress, index, count)
+        else:
+            _pdf_to_xlsx(source, temp_path, options, progress, index, count)
+        if not temp_path.is_file() or temp_path.stat().st_size == 0:
+            raise RuntimeError(f"Conversion did not produce a usable output for '{source.name}'.")
+    return str(final_path)
 
 
 def _office_to_pdf(source: Path, output_path: Path) -> None:
@@ -274,7 +289,7 @@ def _compress_office_package(source: Path, output_path: Path, preset: str, progr
     compression_level = settings["zip_level"]
     temp_path = output_path.with_name(output_path.name + ".tmp")
     temp_path.unlink(missing_ok=True)
-    replacements: dict[str, bytes] = {}
+    replacements: dict[str, bytes] = {}  # member name -> sha256 of the recompressed payload
     try:
         with zipfile.ZipFile(source, "r") as original:
             bad_member = original.testzip()
@@ -297,7 +312,7 @@ def _compress_office_package(source: Path, output_path: Path, preset: str, progr
                         optimized = _recompress_office_media(info.filename, payload, settings)
                         if optimized is not None and len(optimized) < len(payload):
                             payload = optimized
-                            replacements[info.filename] = optimized
+                            replacements[info.filename] = hashlib.sha256(optimized).digest()
                     packed.writestr(info, payload, compress_type=zipfile.ZIP_DEFLATED, compresslevel=compression_level)
                     if progress:
                         percent = int((member_index + 1) / max(1, len(names_before)) * 99)
@@ -307,8 +322,12 @@ def _compress_office_package(source: Path, output_path: Path, preset: str, progr
             if original.namelist() != packed.namelist():
                 raise RuntimeError("Repacked Office package changed its member list.")
             for old_info, new_info in zip(original.infolist(), packed.infolist()):
-                expected = replacements.get(old_info.filename, original.read(old_info))
-                if old_info.filename != new_info.filename or expected != packed.read(new_info):
+                written = packed.read(new_info)
+                if old_info.filename in replacements:
+                    unchanged = hashlib.sha256(written).digest() == replacements[old_info.filename]
+                else:
+                    unchanged = written == original.read(old_info)
+                if old_info.filename != new_info.filename or not unchanged:
                     raise RuntimeError(f"Repacked Office package changed contents in '{old_info.filename}'.")
         os.replace(temp_path, output_path)
     except Exception:
@@ -378,7 +397,8 @@ def _open_pdf(source: Path) -> Any:
         document = fitz.open(source)
     except Exception as exc:
         raise RuntimeError(f"Could not open PDF '{source.name}': {exc}") from exc
-    if document.is_encrypted:
+    # needs_pass is false for owner-only restrictions, which open without a password.
+    if document.needs_pass:
         document.close()
         raise RuntimeError(f"PDF is encrypted and cannot be exported without a password: {source.name}")
     if len(document) == 0:
@@ -417,15 +437,23 @@ def _extract_page(page: Any, options: dict, page_number: int) -> tuple[dict[str,
     return data, text
 
 
+_XML_ILLEGAL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f￾￿]")
+
+
+def _clean_text(value: Any) -> Any:
+    """Drop characters that python-docx and openpyxl refuse to write."""
+    return _XML_ILLEGAL.sub("", value) if isinstance(value, str) else value
+
+
 def _dict_text(data: dict[str, Any]) -> str:
     blocks: list[str] = []
     for block in data.get("blocks", []):
         if block.get("type", 0) != 0:
             continue
-        value = "\n".join(
+        value = _clean_text("\n".join(
             "".join(span.get("text", "") for span in line.get("spans", []))
             for line in block.get("lines", [])
-        ).strip()
+        )).strip()
         if value:
             blocks.append(value)
     return "\n\n".join(blocks).strip()
@@ -438,7 +466,7 @@ def _text_line_records(data: dict[str, Any]) -> list[tuple[tuple[float, float, f
             continue
         for line in block.get("lines", []):
             spans = [span for span in line.get("spans", []) if span.get("text", "")]
-            text = "".join(span.get("text", "") for span in spans).strip()
+            text = _clean_text("".join(span.get("text", "") for span in spans)).strip()
             if text:
                 bbox = tuple(float(item) for item in line.get("bbox", (0, 0, 0, 0)))
                 records.append((bbox, text, spans))
@@ -494,13 +522,20 @@ def _pdf_to_docx(source: Path, output_path: Path, options: dict, progress: Calla
                         x0, y0, x1, y1 = block.get("bbox", (0, 0, 0, 0))
                         width_emu = min(available_width, max(int((x1 - x0) * 12700), int(Inches(0.1))))
                         payload = block.get("image", b"")
-                        if not payload:
+                        embedded = False
+                        if payload:
+                            try:
+                                _add_docx_picture(doc, payload, width_emu, Emu)
+                                embedded = True
+                            except RuntimeError:
+                                pass  # raw streams such as JPEG2000 or JBIG2 cannot be embedded
+                        if not embedded:
                             fitz = _fitz()
-                            payload = page.get_pixmap(clip=fitz.Rect(block["bbox"]), dpi=150, alpha=False).tobytes("png")
-                        _add_docx_picture(doc, payload, width_emu, Emu)
+                            rendered = page.get_pixmap(clip=fitz.Rect(block["bbox"]), dpi=150, alpha=False).tobytes("png")
+                            _add_docx_picture(doc, rendered, width_emu, Emu)
                     elif block.get("type", 0) == 0:
                         for line in block.get("lines", []):
-                            line_text = "".join(span.get("text", "") for span in line.get("spans", []))
+                            line_text = _clean_text("".join(span.get("text", "") for span in line.get("spans", [])))
                             if line_text.strip():
                                 doc.add_paragraph(line_text)
             _notify(progress, int((file_index + (page_index + 1) / len(document_pdf)) / file_count * 100), f"Extracting page {page_index + 1} of {source.name}")
@@ -517,7 +552,6 @@ def _add_docx_picture(document: Any, image_bytes: bytes, width_emu: int, emu_typ
 
 
 def _slide_size(presentation: Any, page: Any) -> None:
-    fitz = _fitz()
     scale = 13.333 * 914400 / max(page.rect.width, page.rect.height)
     presentation.slide_width = int(page.rect.width * scale)
     presentation.slide_height = int(page.rect.height * scale)
@@ -571,7 +605,6 @@ def _pdf_to_pptx_editable(source: Path, output_path: Path, options: dict, progre
     from pptx.enum.text import MSO_ANCHOR, MSO_AUTO_SIZE
     from pptx.util import Pt
 
-    fitz = _fitz()
     document_pdf = _open_pdf(source)
     try:
         presentation = pptx.Presentation()
@@ -644,7 +677,6 @@ def _pdf_to_pptx_editable(source: Path, output_path: Path, options: dict, progre
 
 def _pdf_to_pptx_images(source: Path, output_path: Path, progress: Callable[[int, str], None] | None, file_index: int, file_count: int) -> None:
     pptx = _module("pptx", "python-pptx")
-    fitz = _fitz()
     document_pdf = _open_pdf(source)
     try:
         presentation = pptx.Presentation()
@@ -712,7 +744,7 @@ def _pdf_to_xlsx(source: Path, output_path: Path, options: dict, progress: Calla
                 max_columns = max((len(row) for row in rows), default=0)
                 for row_index, row in enumerate(rows, start=1):
                     for column_index, value in enumerate(row, start=start_column):
-                        cell = sheet.cell(row=row_index, column=column_index, value=value)
+                        cell = sheet.cell(row=row_index, column=column_index, value=_clean_text(value))
                         _force_text(cell)
                         cell.alignment = Alignment(wrap_text=True, vertical="top")
                         if row_index == 1:

@@ -1410,20 +1410,6 @@ class Workbench(QMainWindow):
             if values[2] <= values[0] or values[3] <= values[1]:
                 raise ValueError("圖片區域的右下角座標必須大於左上角座標。")
             return values
-        if key == "rect" and isinstance(widget, QLineEdit):
-            raw = widget.text().strip()
-            if not raw:
-                return None
-            fields = [part.strip() for part in raw.split(",")]
-            if len(fields) != 4:
-                raise ValueError("位置與大小請輸入 x0、y0、x1、y1 四個座標，例如 250,650,410,705。")
-            try:
-                values = [float(field) for field in fields]
-            except ValueError as exc:
-                raise ValueError("位置與大小請輸入有效數字。") from exc
-            if values[2] <= values[0] or values[3] <= values[1]:
-                raise ValueError("圖片區域的右下角座標必須大於左上角座標。")
-            return values
         if kind in {"textarea", "multiline"}:
             return widget.toPlainText()  # type: ignore[attr-defined]
         if isinstance(widget, QLineEdit):

@@ -11,16 +11,14 @@ from contextlib import contextmanager
 import difflib
 from io import BytesIO
 import math
-import os
 from pathlib import Path
-import tempfile
-from typing import Callable, Iterator
+from typing import Iterator
 
 import fitz
 from PIL import Image, ImageOps
 
+from ._common import Progress, notify as _notify, output_slot as _output_slot, prepare_dir as _prepare_dir, safe_filename as _safe_filename
 
-Progress = Callable[[int, str], None] | None
 
 OPERATIONS = {
     "pdf_merge": "Merge PDFs",
@@ -42,68 +40,6 @@ OPERATIONS = {
     "pdf_to_markdown": "Convert PDF to Markdown",
     "pdf_stamp_image": "Add image or signature to PDF",
 }
-
-
-def _notify(progress: Progress, percent: int, message: str) -> None:
-    if progress is not None:
-        progress(max(0, min(100, int(percent))), message)
-
-
-def _prepare_dir(output_dir: str) -> Path:
-    if not output_dir:
-        raise ValueError("An output folder is required.")
-    folder = Path(output_dir).expanduser()
-    folder.mkdir(parents=True, exist_ok=True)
-    if not folder.is_dir():
-        raise NotADirectoryError(f"Output folder is not a directory: {folder}")
-    return folder.resolve()
-
-
-def _safe_filename(filename: str) -> str:
-    """Accept a leaf filename only; never let options escape the output folder."""
-    candidate = Path(filename)
-    if candidate.name != filename or "/" in filename or "\\" in filename or filename in {"", ".", ".."}:
-        raise ValueError("Output names must be a simple file name.")
-    return filename
-
-
-@contextmanager
-def _output_slot(output_dir: Path, filename: str) -> Iterator[tuple[Path, Path]]:
-    """Reserve a unique final name and atomically publish a completed file."""
-    filename = _safe_filename(filename)
-    desired = output_dir / filename
-    stem, suffix = desired.stem, desired.suffix
-    index = 1
-    while True:
-        candidate = desired if index == 1 else output_dir / f"{stem} ({index}){suffix}"
-        try:
-            descriptor = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            os.close(descriptor)
-            final_path = candidate
-            break
-        except FileExistsError:
-            index += 1
-
-    try:
-        descriptor, temp_name = tempfile.mkstemp(
-            prefix=".clockwork-", suffix=suffix or ".tmp", dir=output_dir
-        )
-    except Exception:
-        final_path.unlink(missing_ok=True)
-        raise
-    os.close(descriptor)
-    temp_path = Path(temp_name)
-    committed = False
-    try:
-        yield temp_path, final_path
-        if not temp_path.is_file():
-            raise RuntimeError("The PDF operation did not create its output file.")
-        os.replace(temp_path, final_path)
-        committed = True
-    finally:
-        temp_path.unlink(missing_ok=True)
-        if not committed:
-            final_path.unlink(missing_ok=True)
 
 
 def _output_name(options: dict, default: str) -> str:
@@ -300,9 +236,8 @@ def _delete_pages(inputs: list[str], output_dir: Path, options: dict, progress: 
         page_indexes = _pages(options.get("pages"), document.page_count)
         if len(page_indexes) >= document.page_count:
             raise ValueError("At least one page must remain in the PDF.")
-        for index, page_index in enumerate(sorted(page_indexes, reverse=True), start=1):
-            document.delete_page(page_index)
-            _notify(progress, round(index * 80 / len(page_indexes)), f"Deleted selected page {index}")
+        document.delete_pages(sorted(page_indexes))
+        _notify(progress, 80, f"Deleted {len(page_indexes)} page(s)")
         saved = _save_pdf(document, output_dir, f"{path.stem}_pages_deleted.pdf", garbage=3, deflate=True, encryption=fitz.PDF_ENCRYPT_KEEP)
     return [saved]
 
@@ -425,7 +360,8 @@ def _compress(inputs: list[str], output_dir: Path, options: dict, progress: Prog
                     if "A" in opened.getbands() or (opened.mode == "P" and "transparency" in opened.info):
                         skipped += 1
                         continue
-                    image = ImageOps.exif_transpose(opened)
+                    # PDF viewers ignore EXIF orientation on image XObjects, so the pixels must stay as stored.
+                    image = opened
                     if image.width * image.height > 120_000_000:
                         skipped += 1
                         continue
@@ -495,10 +431,19 @@ def _watermark(inputs: list[str], output_dir: Path, options: dict, progress: Pro
                 max_line_width = max(measure_line(line) for line in text.splitlines() or [text])
             except Exception:
                 max_line_width = max((len(line) for line in text.splitlines() or [text]), default=0) * float(font_size) * 0.65
-            if max_line_width > rect.width - 24:
+            # At 90/270 degrees the text runs along the page height, so that is the limit.
+            vertical = float(rotation) % 90 == 0 and int(rotation) % 180 != 0
+            line_limit = (rect.height if vertical else rect.width) - 24
+            if max_line_width > line_limit:
                 raise ValueError(f"Watermark text is too wide for page {index + 1}; shorten it or reduce the font size.")
             if float(rotation) % 90 == 0:
-                box = fitz.Rect(rect.x0 + 12, rect.y0 + rect.height * 0.38, rect.x1 - 12, rect.y0 + rect.height * 0.62)
+                if vertical:
+                    # Lines stack across the box width, so size it from the line count and centre it.
+                    stack = max(rect.width * 0.24, len(text.splitlines() or [text]) * float(font_size) * 1.8)
+                    stack = min(stack, rect.width - 24)
+                    box = fitz.Rect(rect.x0 + (rect.width - stack) / 2, rect.y0 + 12, rect.x0 + (rect.width + stack) / 2, rect.y1 - 12)
+                else:
+                    box = fitz.Rect(rect.x0 + 12, rect.y0 + rect.height * 0.38, rect.x1 - 12, rect.y0 + rect.height * 0.62)
                 remaining = page.insert_textbox(box, text, fontname=fontname, fontsize=font_size, color=(0.45, 0.45, 0.45), fill_opacity=float(opacity), align=1, rotate=int(rotation) % 360, overlay=True)
                 if remaining < 0:
                     raise ValueError(f"Watermark text does not fit on page {index + 1}; reduce its font size.")
