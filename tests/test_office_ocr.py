@@ -14,6 +14,13 @@ from PIL import Image, ImageDraw, ImageFont
 
 from clockwork_pdf.engines import office, ocr
 
+SAMPLE = "Clockwork local OCR sample 123"
+
+
+def _squash(text: str) -> str:
+    """Drop whitespace: the fallback font on Windows renders word gaps too narrow for OCR."""
+    return "".join(text.split())
+
 
 def _make_text_pdf(path: Path) -> Path:
     artwork_path = path.parent / "pdf_artwork.png"
@@ -38,7 +45,7 @@ def _make_text_image(path: Path) -> Path:
         font = ImageFont.truetype("DejaVuSans.ttf", 52)
     except OSError:
         font = ImageFont.load_default()
-    draw.text((40, 120), "Clockwork local OCR sample 123", fill="black", font=font)
+    draw.text((40, 120), SAMPLE, fill="black", font=font)
     image.save(path)
     return path
 
@@ -283,12 +290,12 @@ def test_bundled_ocr_works_without_external_tesseract_executable(tmp_path: Path,
     source = _make_text_image(tmp_path / "scan.png")
 
     text_output = Path(ocr.run("ocr_text", [str(source)], str(tmp_path / "out"), {})[0])
-    assert "Clockwork local OCR sample 123" in text_output.read_text(encoding="utf-8")
+    assert _squash(SAMPLE) in _squash(text_output.read_text(encoding="utf-8"))
 
     pdf_output = Path(ocr.run("ocr_searchable_pdf", [str(source)], str(tmp_path / "out"), {})[0])
     searchable = fitz.open(pdf_output)
     assert len(searchable) == 1
-    assert "Clockwork local OCR sample 123" in searchable[0].get_text()
+    assert _squash(SAMPLE) in _squash(searchable[0].get_text())
     assert searchable[0].get_images(full=True)
     searchable.close()
 
@@ -307,7 +314,7 @@ def test_bundled_ocr_works_without_external_tesseract_executable(tmp_path: Path,
     editable = Presentation(editable_path)
     assert len(editable.slides) == 1
     assert any(
-        "Clockwork local OCR sample 123" in shape.text
+        _squash(SAMPLE) in _squash(shape.text)
         for shape in editable.slides[0].shapes
         if shape.has_text_frame
     )
