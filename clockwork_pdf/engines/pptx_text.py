@@ -88,6 +88,79 @@ def _is_symbol_font(pdf_font: str) -> bool:
     return any(hint in lowered for hint in _SYMBOL_FONT_HINTS)
 
 
+_MONOSPACE_HINTS = ("courier", "consolas", "mono", "menlo", "lucidaconsole", "mingliu", "msgothic", "simsun")
+
+
+def _is_monospace(pdf_font: str) -> bool:
+    lowered = (pdf_font or "").lower().replace(" ", "")
+    # PMingLiU is the proportional MingLiU; Monotype is a foundry, not a width.
+    lowered = lowered.replace("pmingliu", "").replace("monotype", "")
+    return any(hint in lowered for hint in _MONOSPACE_HINTS)
+
+
+def _line_is_monospace(line: _Line) -> bool:
+    return bool(line.spans) and _is_monospace(line.spans[0].get("font", ""))
+
+
+# A horizontal rule drawn on the page: (x0, x1, y).
+Rule = tuple[float, float, float]
+
+
+def page_rules(page: Any) -> list[Rule]:
+    """Horizontal edges drawn on a page: table borders, underlines, box edges.
+
+    Text on either side of such an edge belongs to different cells or boxes,
+    even when the lines are spaced like a wrapped paragraph.
+    """
+    rules: list[Rule] = []
+    try:
+        drawings = page.get_drawings()
+    except Exception:  # noqa: BLE001 - rules only refine grouping; a bad drawing must not stop export
+        return rules
+    for drawing in drawings:
+        for item in drawing.get("items", []):
+            kind = item[0]
+            if kind == "l":
+                start, end = item[1], item[2]
+                if abs(start.y - end.y) <= 1.0 and abs(start.x - end.x) > 2.0:
+                    rules.append((min(start.x, end.x), max(start.x, end.x), (start.y + end.y) / 2))
+            elif kind == "re":
+                rect = item[1]
+                if rect.width > 2.0:
+                    rules.append((rect.x0, rect.x1, rect.y0))
+                    if rect.height > 1.0:
+                        rules.append((rect.x0, rect.x1, rect.y1))
+            elif kind == "qu":
+                rect = item[1].rect
+                if rect.width > 2.0:
+                    rules.append((rect.x0, rect.x1, rect.y0))
+                    rules.append((rect.x0, rect.x1, rect.y1))
+    rules.sort(key=lambda rule: rule[2])
+    return rules
+
+
+def _ruled_apart(rules: list[Rule], upper: _Line, lower: _Line) -> bool:
+    """Whether a drawn horizontal edge separates two vertically adjacent lines."""
+    if not rules:
+        return False
+    size = max(upper.size, lower.size)
+    # Start below the upper line's underline zone and stop above the lower line's glyphs.
+    low, high = upper.baseline + 0.25 * size, lower.baseline - 0.6 * size
+    if high <= low:
+        return False
+    left, right = max(upper.x0, lower.x0), min(upper.x1, lower.x1)
+    if right <= left:
+        left, right = min(upper.x0, lower.x0), max(upper.x1, lower.x1)
+    for x0, x1, y in rules:
+        if y < low:
+            continue
+        if y > high:
+            break
+        if x0 < right - 1 and x1 > left + 1:
+            return True
+    return False
+
+
 @dataclass
 class _Marker:
     char: str
@@ -358,11 +431,16 @@ def _first_word_width(line: _Line) -> float:
     return len(word) * line.size * 0.5
 
 
-def _continues(paragraph: _Paragraph, line: _Line) -> bool:
+def _continues(paragraph: _Paragraph, line: _Line, rules: list[Rule] = ()) -> bool:
     """Whether `line` is the wrapped continuation of `paragraph`."""
     last = paragraph.last
     size = max(last.size, line.size)
     if line.marker or _NUMBERED_START.match(line.text):
+        return False
+    # Code and ASCII diagrams in fixed-width fonts keep their own line breaks.
+    if _line_is_monospace(last) or _line_is_monospace(line):
+        return False
+    if _ruled_apart(rules, last, line):
         return False
     if not (0.85 <= line.size / last.size <= 1.18):
         return False
@@ -394,7 +472,7 @@ def _continues(paragraph: _Paragraph, line: _Line) -> bool:
     return last.x1 + _first_word_width(line) >= right_edge - 0.5 * size
 
 
-def _build_paragraphs(lines: list[_Line]) -> list[_Paragraph]:
+def _build_paragraphs(lines: list[_Line], rules: list[Rule] = ()) -> list[_Paragraph]:
     paragraphs: list[_Paragraph] = []
     for line in lines:
         target = None
@@ -403,7 +481,7 @@ def _build_paragraphs(lines: list[_Line]) -> list[_Paragraph]:
                 continue
             if paragraph.last.baseline < line.baseline - 2 * max(line.size, paragraph.size):
                 continue
-            if _continues(paragraph, line):
+            if _continues(paragraph, line, rules):
                 target = paragraph
                 break
         if target is not None:
@@ -414,8 +492,10 @@ def _build_paragraphs(lines: list[_Line]) -> list[_Paragraph]:
     return paragraphs
 
 
-def _joins_box(box: _Box, paragraph: _Paragraph) -> bool:
+def _joins_box(box: _Box, paragraph: _Paragraph, rules: list[Rule] = ()) -> bool:
     previous = box.paragraphs[-1]
+    if _ruled_apart(rules, previous.last, paragraph.first):
+        return False
     if previous.align != "left" or paragraph.align != "left":
         return False
     ratio = paragraph.size / previous.size
@@ -434,14 +514,14 @@ def _joins_box(box: _Box, paragraph: _Paragraph) -> bool:
     return paragraph.right > box.left
 
 
-def _build_boxes(paragraphs: list[_Paragraph]) -> list[_Box]:
+def _build_boxes(paragraphs: list[_Paragraph], rules: list[Rule] = ()) -> list[_Box]:
     boxes: list[_Box] = []
     for paragraph in paragraphs:
         target = None
         for box in reversed(boxes):
             if box.bottom < paragraph.top - 2 * paragraph.size:
                 continue
-            if _joins_box(box, paragraph):
+            if _joins_box(box, paragraph, rules):
                 target = box
                 break
         if target is not None:
@@ -451,9 +531,27 @@ def _build_boxes(paragraphs: list[_Paragraph]) -> list[_Box]:
     return boxes
 
 
-def layout_text(data: dict[str, Any]) -> list[_Box]:
-    """Group a page's text into text boxes made of paragraphs."""
-    return _build_boxes(_build_paragraphs(_collect_lines(data)))
+def _mark_justified(paragraphs: list[_Paragraph]) -> None:
+    """Flag left-aligned paragraphs whose wrapped lines all end on the same edge."""
+    for paragraph in paragraphs:
+        body = paragraph.lines[:-1]
+        if paragraph.align != "left" or len(body) < 2:
+            continue
+        edges = [line.x1 for line in body]
+        if max(edges) - min(edges) <= 0.25 * paragraph.size and paragraph.last.x1 < max(edges) + 0.25 * paragraph.size:
+            paragraph.align = "justify"
+
+
+def layout_text(data: dict[str, Any], rules: list[Rule] = ()) -> list[_Box]:
+    """Group a page's text into text boxes made of paragraphs.
+
+    `rules` are horizontal edges drawn on the page (see `page_rules`); text is
+    never joined across them.
+    """
+    paragraphs = _build_paragraphs(_collect_lines(data), rules)
+    boxes = _build_boxes(paragraphs, rules)
+    _mark_justified(paragraphs)
+    return boxes
 
 
 def _join_line_text(previous: str, following: str, had_trailing_space: bool) -> str:
@@ -537,7 +635,7 @@ def _no_bullet(paragraph: Any) -> None:
 
 
 def add_text_boxes(slide: Any, data: dict[str, Any], page_width: float, page_height: float,
-                   scale: float, offset_x: float, offset_y: float) -> None:
+                   scale: float, offset_x: float, offset_y: float, rules: list[Rule] = ()) -> None:
     """Add editable text boxes for a PDF page's text to `slide`."""
     from pptx.dml.color import RGBColor
     from pptx.enum.text import MSO_ANCHOR, MSO_AUTO_SIZE, PP_ALIGN
@@ -545,7 +643,7 @@ def add_text_boxes(slide: Any, data: dict[str, Any], page_width: float, page_hei
 
     pt = scale / _EMU_PER_PT  # slide points per PDF point
 
-    for box in layout_text(data):
+    for box in layout_text(data, rules):
         wraps = any(len(paragraph.lines) > 1 for paragraph in box.paragraphs)
         left_pdf = max(0.0, box.left)
         right_pdf = min(page_width, max(box.right, left_pdf + 1))
@@ -580,6 +678,8 @@ def add_text_boxes(slide: Any, data: dict[str, Any], page_width: float, page_hei
                 paragraph.space_before = Pt(max(0.0, gap) * pt)
             if source.align == "center":
                 paragraph.alignment = PP_ALIGN.CENTER
+            elif source.align == "justify":
+                paragraph.alignment = PP_ALIGN.JUSTIFY
 
             first_line = source.first
             text_left = min(line.x0 for line in source.lines[1:]) if len(source.lines) > 1 else first_line.x0
@@ -588,7 +688,7 @@ def add_text_boxes(slide: Any, data: dict[str, Any], page_width: float, page_hei
             ppr = paragraph._p.get_or_add_pPr()
             margin = max(0.0, text_left - left_pdf)
             first_indent = (first_line.left if first_line.marker else first_line.x0) - text_left
-            if source.align == "left":
+            if source.align in ("left", "justify"):
                 ppr.set("marL", str(int(Emu(int(margin * scale)))))
                 ppr.set("indent", str(int(Emu(int(first_indent * scale)))))
 

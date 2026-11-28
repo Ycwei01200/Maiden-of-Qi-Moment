@@ -633,7 +633,10 @@ def _pdf_to_pptx_editable(source: Path, output_path: Path, options: dict, progre
             )
             # Lines are regrouped into paragraphs and text boxes, with list
             # markers turned into real PowerPoint bullets.
-            pptx_text.add_text_boxes(slide, data, page.rect.width, page.rect.height, scale, offset_x, offset_y)
+            pptx_text.add_text_boxes(
+                slide, data, page.rect.width, page.rect.height, scale, offset_x, offset_y,
+                pptx_text.page_rules(page),
+            )
             if progress:
                 progress(int((file_index + (page_index + 1) / len(document_pdf)) / file_count * 100), f"Building editable slide {page_index + 1} of {source.name}")
         presentation.save(output_path)

@@ -7,7 +7,7 @@ from pptx import Presentation
 from pptx.oxml.ns import qn
 
 from clockwork_pdf.engines import office
-from clockwork_pdf.engines.pptx_text import layout_text, office_font_name
+from clockwork_pdf.engines.pptx_text import _is_monospace, layout_text, office_font_name
 
 
 def _span(text: str, x0: float, baseline: float, size: float = 11.0, font: str = "ArialMT", width: float | None = None) -> dict:
@@ -125,3 +125,43 @@ def test_editable_pptx_groups_text_and_uses_native_bullets(tmp_path: Path) -> No
     wrapped = next(shape for shape in boxes if "paragraph" in shape.text_frame.text)
     assert len(wrapped.text_frame.paragraphs) == 1
     assert "second line of text" in wrapped.text_frame.text
+
+
+def test_table_rows_separated_by_a_rule_are_not_joined() -> None:
+    # Two cells on consecutive table rows, close enough to look like a wrapped line.
+    data = _page(
+        _line(_span("Software that captures every packet on the wire", 90, 140.8, size=10.0, width=300)),
+        _line(_span("Traffic generated", 90, 156.7, size=10.0, width=90)),
+    )
+    assert len(layout_text(data)[0].paragraphs) == 1  # without the rule they look like one paragraph
+    boxes = layout_text(data, [(80.0, 400.0, 147.0)])
+    assert sum(len(box.paragraphs) for box in boxes) == 2
+
+
+def test_monospace_lines_keep_their_own_breaks() -> None:
+    data = _page(
+        _line(_span("Application data flows down the stack here", 90, 120, font="CourierNewPSMT", width=300)),
+        _line(_span("|", 150, 132, font="CourierNewPSMT", width=6)),
+        _line(_span("v", 150, 144, font="CourierNewPSMT", width=6)),
+    )
+    assert sum(len(box.paragraphs) for box in layout_text(data)) == 3
+
+
+def test_justified_paragraph_is_detected() -> None:
+    data = _page(
+        _line(_span("Justified text stretches every wrapped line so", 90, 120, width=400)),
+        _line(_span("that both edges line up neatly on the page and", 90, 134, width=400)),
+        _line(_span("only the last line ends early.", 90, 148, width=160)),
+    )
+    paragraph = layout_text(data)[0].paragraphs[0]
+    assert len(paragraph.lines) == 3
+    assert paragraph.align == "justify"
+
+
+def test_monospace_font_detection() -> None:
+    assert _is_monospace("CourierNewPSMT")
+    assert _is_monospace("DejaVuSansMono")
+    assert _is_monospace("MingLiU")
+    assert not _is_monospace("PMingLiU")
+    assert not _is_monospace("MonotypeCorsiva")
+    assert not _is_monospace("ArialMT")
