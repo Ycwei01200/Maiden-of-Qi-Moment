@@ -602,8 +602,7 @@ def _render_non_text_background(page: Any, data: dict[str, Any]) -> bytes:
 
 def _pdf_to_pptx_editable(source: Path, output_path: Path, options: dict, progress: Callable[[int, str], None] | None, file_index: int, file_count: int) -> None:
     pptx = _module("pptx", "python-pptx")
-    from pptx.enum.text import MSO_ANCHOR, MSO_AUTO_SIZE
-    from pptx.util import Pt
+    from . import pptx_text
 
     document_pdf = _open_pdf(source)
     try:
@@ -632,42 +631,9 @@ def _pdf_to_pptx_editable(source: Path, output_path: Path, options: dict, progre
                 width=int(page.rect.width * scale),
                 height=int(page.rect.height * scale),
             )
-            for bbox, line_text, spans in _text_line_records(data):
-                x0, y0, x1, y1 = bbox
-                x0 = max(0.0, min(page.rect.width, x0))
-                y0 = max(0.0, min(page.rect.height, y0))
-                x1 = max(x0 + 1, min(page.rect.width, x1))
-                y1 = max(y0 + 1, min(page.rect.height, y1))
-                left = int(offset_x + x0 * scale)
-                top = int(offset_y + y0 * scale)
-                width = max(int((x1 - x0) * scale), int(Pt(4)))
-                height = max(int((y1 - y0) * scale * 1.25), int(Pt(8)))
-                shape = slide.shapes.add_textbox(left, top, width, height)
-                frame = shape.text_frame
-                frame.clear()
-                frame.margin_left = 0
-                frame.margin_right = 0
-                frame.margin_top = 0
-                frame.margin_bottom = 0
-                frame.word_wrap = False
-                frame.auto_size = MSO_AUTO_SIZE.TEXT_TO_FIT_SHAPE
-                frame.vertical_anchor = MSO_ANCHOR.MIDDLE
-                paragraph = frame.paragraphs[0]
-                for span_index, span in enumerate(spans):
-                    run = paragraph.runs[0] if span_index == 0 and paragraph.runs else paragraph.add_run()
-                    run.text = span.get("text", "")
-                    font = run.font
-                    font.name = span.get("font", "Arial")
-                    font.size = Pt(max(4, min(72, float(span.get("size", 10)) * scale / 12700)))
-                    flags = int(span.get("flags", 0))
-                    font.bold = bool(flags & 16)
-                    font.italic = bool(flags & 2)
-                    color_value = int(span.get("color", 0))
-                    font.color.rgb = pptx.dml.color.RGBColor(
-                        (color_value >> 16) & 0xFF,
-                        (color_value >> 8) & 0xFF,
-                        color_value & 0xFF,
-                    )
+            # Lines are regrouped into paragraphs and text boxes, with list
+            # markers turned into real PowerPoint bullets.
+            pptx_text.add_text_boxes(slide, data, page.rect.width, page.rect.height, scale, offset_x, offset_y)
             if progress:
                 progress(int((file_index + (page_index + 1) / len(document_pdf)) / file_count * 100), f"Building editable slide {page_index + 1} of {source.name}")
         presentation.save(output_path)
