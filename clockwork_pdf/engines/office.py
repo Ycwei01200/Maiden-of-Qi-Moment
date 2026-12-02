@@ -7,8 +7,10 @@ text and page sequence, while graphics and precise layout may be omitted.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import io
+import logging
 import os
 import platform
 import re
@@ -480,7 +482,264 @@ def _page_has_visual_content(page: Any) -> bool:
         return True
 
 
+def _layout_converter() -> Any:
+    """Return pdf2docx's Converter, or None when the package is not installed."""
+    try:
+        from pdf2docx import Converter
+    except ImportError:
+        return None
+    return Converter
+
+
+def _needs_ocr(document_pdf: Any) -> bool:
+    # Only pictures or outlined shapes can hold text that OCR would recover.
+    # A bare content stream is present on nearly every page, blank ones included,
+    # so it must not push a text document off the layout converter.
+    def scanned(page: Any) -> bool:
+        if page.get_text("text").strip():
+            return False
+        try:
+            return bool(page.get_images(full=True) or page.get_drawings())
+        except Exception:  # noqa: BLE001 - an unreadable page is safest on the OCR path
+            return True
+
+    return any(scanned(page) for page in document_pdf)
+
+
 def _pdf_to_docx(source: Path, output_path: Path, options: dict, progress: Callable[[int, str], None] | None, file_index: int, file_count: int) -> None:
+    # Text PDFs go through pdf2docx, which rebuilds paragraphs, tables, shading
+    # and images as real Word structures. Scanned pages have no text for it to
+    # rebuild, so any document with one keeps the OCR-based line extraction.
+    converter = _layout_converter()
+    if converter is not None:
+        document_pdf = _open_pdf(source)
+        try:
+            scanned = _needs_ocr(document_pdf)
+        finally:
+            document_pdf.close()
+        if not scanned:
+            _notify(progress, int(file_index / file_count * 100), f"Rebuilding Word layout for {source.name}")
+            try:
+                _pdf_to_docx_layout(converter, source, output_path, progress, file_index, file_count)
+            except Exception as exc:  # noqa: BLE001 - any layout failure falls back to plain extraction
+                _notify(progress, int(file_index / file_count * 100), f"Layout rebuild failed ({exc}); using plain text extraction")
+            else:
+                _notify(progress, int((file_index + 1) / file_count * 100), f"Finished {source.name}")
+                return
+    _pdf_to_docx_lines(source, output_path, options, progress, file_index, file_count)
+
+
+class _LayoutProgress(logging.Handler):
+    """Turn pdf2docx's per-page log lines into progress updates.
+
+    pdf2docx has no progress callback; it logs "[3/4] Parsing pages" and
+    "[4/4] Creating pages", each followed by one "(i/n) Page p" line per page.
+    Parsing is the slow half, so it gets the first 80% of this file's share.
+    """
+
+    def __init__(self, progress: Callable[[int, str], None] | None, name: str, file_index: int, file_count: int) -> None:
+        super().__init__(logging.INFO)
+        self.progress, self.name, self.file_index, self.file_count = progress, name, file_index, file_count
+        self.phase = None
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            message = str(record.msg)
+            if "[3/4]" in message:
+                self.phase = "parse"
+            elif "[4/4]" in message:
+                self.phase = "create"
+            elif self.phase and message.startswith("(%d/%d)") and len(record.args or ()) >= 2:
+                done, total = int(record.args[0]), max(1, int(record.args[1]))
+                start, span = (0.0, 0.8) if self.phase == "parse" else (0.8, 0.2)
+                share = start + span * done / total
+                verb = "Analyzing" if self.phase == "parse" else "Writing"
+                _notify(self.progress, int((self.file_index + share) / self.file_count * 100), f"{verb} page {done} of {total} in {self.name}")
+        except Exception:  # noqa: BLE001, S110 - progress must never break the conversion
+            pass
+
+
+def _pdf_to_docx_layout(
+    converter_type: Any, source: Path, output_path: Path,
+    progress: Callable[[int, str], None] | None = None, file_index: int = 0, file_count: int = 1,
+) -> None:
+    root = logging.getLogger()
+    handler = _LayoutProgress(progress, source.name, file_index, file_count)
+    previous_level = root.level
+    root.addHandler(handler)
+    root.setLevel(min(previous_level or logging.WARNING, logging.INFO))
+    converter = converter_type(str(source))
+    try:
+        # Borderless "stream" table detection wraps shaded call-out boxes and
+        # the text between them into one table, which moved whole sections
+        # (headings included) out of reading order. Bordered tables are still
+        # detected; the call-out colours are put back by _polish_layout_docx.
+        converter.convert(str(output_path), multi_processing=False, parse_stream_table=False)
+    finally:
+        converter.close()
+        root.removeHandler(handler)
+        root.setLevel(previous_level)
+    if not output_path.is_file() or output_path.stat().st_size == 0:
+        raise RuntimeError("pdf2docx produced no output")
+    staged = output_path.with_name(output_path.name + ".polish")
+    try:
+        _polish_layout_docx(source, output_path, staged)
+        os.replace(staged, output_path)
+    except Exception:  # the unpolished document is still correct, only plainer
+        logging.getLogger(__name__).warning("Could not polish %s", output_path.name, exc_info=True)
+        staged.unlink(missing_ok=True)
+
+
+_W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+
+
+def _w(tag: str) -> str:
+    return _W_NS + tag
+
+
+def _normalized(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _shaded_boxes(source: Path) -> list[tuple[str, str, int]]:
+    """Coloured call-out boxes in reading order: (text inside, fill hex, line count).
+
+    Only boxes tall enough to hold a line of text count; thin rules and table cell
+    backgrounds are skipped (cells keep the colour pdf2docx already gives them).
+    """
+    boxes: list[tuple[str, str, int]] = []
+    with _open_pdf(source) as document_pdf:
+        for page in document_pdf:
+            rects = []
+            for drawing in page.get_drawings():
+                fill, rect = drawing.get("fill"), drawing.get("rect")
+                if not fill or rect is None or min(fill) > 0.985 or rect.height < 12 or rect.width < 120:
+                    continue
+                rects.append((rect, fill))
+            # Keep the outer box when a PDF paints a box and then each of its lines.
+            outer = [
+                (rect, fill) for rect, fill in rects
+                if not any(other != rect and other.contains(rect) and other_fill == fill for other, other_fill in rects)
+            ]
+            for rect, fill in sorted(outer, key=lambda item: (item[0].y0, item[0].x0)):
+                lines = [line for line in page.get_text("text", clip=rect).splitlines() if line.strip()]
+                text = _normalized(" ".join(lines))
+                if text:
+                    colour = "".join(f"{round(channel * 255):02X}" for channel in fill[:3])
+                    boxes.append((text, colour, len(lines)))
+    return boxes
+
+
+def _tidy_layout_tables(body: Any) -> None:
+    """Make pdf2docx tables open the same in Word as in the PDF.
+
+    pdf2docx writes fractional border sizes, '#'-prefixed colours and the
+    start/end border names, which Word partly ignores (missing cell lines), and
+    exact row heights that clip the last line of a cell.
+    """
+    side_names = {"start": "left", "end": "right"}
+    border_order = ["top", "left", "bottom", "right", "insideH", "insideV"]
+    for table in body.iter(_w("tbl")):
+        for height in table.iter(_w("trHeight")):
+            if height.get(_w("hRule")) == "exact":
+                height.set(_w("hRule"), "atLeast")
+        for indent in table.iter(_w("tblInd")):
+            indent.set(_w("w"), str(round(float(indent.get(_w("w"), "0")))))
+        for margins in table.iter(_w("tcMar")):
+            for side in list(margins):
+                local = side.tag.removeprefix(_W_NS)
+                side.tag = _w(side_names.get(local, local))
+        rows = table.findall(_w("tr"))
+        # pdf2docx often drops the closing line under the last row of a table.
+        for borders in rows[-1].iter(_w("tcBorders")) if rows else ():
+            top = borders.find(_w("top"))
+            if top is not None and borders.find(_w("bottom")) is None:
+                closing = copy.deepcopy(top)
+                closing.tag = _w("bottom")
+                borders.append(closing)
+        for borders in table.iter(_w("tcBorders")):
+            sides = list(borders)
+            for side in sides:
+                local = side.tag.removeprefix(_W_NS)
+                side.tag = _w(side_names.get(local, local))
+                size = side.get(_w("sz"))
+                if size is not None:
+                    side.set(_w("sz"), str(max(2, round(float(size)))))
+                colour = side.get(_w("color"))
+                if colour:
+                    side.set(_w("color"), colour.lstrip("#"))
+                borders.remove(side)
+            rank = {name: index for index, name in enumerate(border_order)}
+            for side in sorted(sides, key=lambda item: rank.get(item.tag.removeprefix(_W_NS), len(rank))):
+                borders.append(side)
+        for shade in table.iter(_w("shd")):
+            for name, default in (("val", "clear"), ("color", "auto")):
+                if shade.get(_w(name)) is None:
+                    shade.set(_w(name), default)
+            fill = shade.get(_w("fill"))
+            if fill:
+                shade.set(_w("fill"), fill.lstrip("#"))
+
+
+def _shade_paragraph(paragraph: Any, colour: str, multi_line: bool) -> None:
+    properties = paragraph.find(_w("pPr"))
+    if properties is None:
+        properties = paragraph.makeelement(_w("pPr"), {})
+        paragraph.insert(0, properties)
+    for old in properties.findall(_w("pBdr")) + properties.findall(_w("shd")):
+        properties.remove(old)
+    # Same-colour side borders give the shading some padding. Top and bottom
+    # borders are left out: their extra height pushed text onto new pages.
+    border = properties.makeelement(_w("pBdr"), {})
+    for side, space in (("left", "4"), ("right", "4")):
+        border.append(border.makeelement(_w(side), {_w("val"): "single", _w("sz"): "4", _w("space"): space, _w("color"): colour}))
+    shade = properties.makeelement(_w("shd"), {_w("val"): "clear", _w("color"): "auto", _w("fill"): colour})
+    anchor = properties.find(_w("spacing"))
+    if anchor is None:
+        properties.append(border)
+        properties.append(shade)
+    else:
+        anchor.addprevious(border)
+        anchor.addprevious(shade)
+    indent = properties.find(_w("ind"))
+    if indent is not None:
+        for side in ("left", "right"):
+            indent.set(_w(side), "100")
+        indent.set(_w("firstLine"), "0")
+    # A box's text sits off-centre on the page, so pdf2docx guesses "centred".
+    justify = properties.find(_w("jc"))
+    if justify is not None and justify.get(_w("val")) == "center":
+        justify.set(_w("val"), "both" if multi_line else "left")
+
+
+def _polish_layout_docx(source: Path, docx_path: Path, output_path: Path) -> None:
+    document = _module("docx", "python-docx").Document(str(docx_path))
+    body = document.element.body
+    _tidy_layout_tables(body)
+    # Cell backgrounds are already in the tables; matching them here would only
+    # use up the look-ahead window below.
+    cell_texts = {
+        _normalized("".join(node.text or "" for node in cell.iter(_w("t"))))
+        for cell in body.iter(_w("tc"))
+    }
+    boxes = [box for box in _shaded_boxes(source) if box[0] not in cell_texts]
+    current = 0
+    for paragraph in body.iterchildren(_w("p")):
+        text = _normalized("".join(node.text or "" for node in paragraph.iter(_w("t"))))
+        if len(text) < 4:
+            continue
+        # Look only a few boxes ahead so a sentence repeated later in the
+        # document is not shaded by a box it does not belong to.
+        for index in range(current, min(current + 8, len(boxes))):
+            box_text, colour, line_count = boxes[index]
+            if text in box_text:
+                _shade_paragraph(paragraph, colour, line_count > 1 or len(text) > 90)
+                current = index
+                break
+    document.save(str(output_path))
+
+
+def _pdf_to_docx_lines(source: Path, output_path: Path, options: dict, progress: Callable[[int, str], None] | None, file_index: int, file_count: int) -> None:
     Document = _module("docx", "Document").Document
     docx_shared = _module("docx.shared", "python-docx")
     Inches = docx_shared.Inches
@@ -602,8 +861,7 @@ def _render_non_text_background(page: Any, data: dict[str, Any]) -> bytes:
 
 def _pdf_to_pptx_editable(source: Path, output_path: Path, options: dict, progress: Callable[[int, str], None] | None, file_index: int, file_count: int) -> None:
     pptx = _module("pptx", "python-pptx")
-    from pptx.enum.text import MSO_ANCHOR, MSO_AUTO_SIZE
-    from pptx.util import Pt
+    from . import pptx_text
 
     document_pdf = _open_pdf(source)
     try:
@@ -632,42 +890,12 @@ def _pdf_to_pptx_editable(source: Path, output_path: Path, options: dict, progre
                 width=int(page.rect.width * scale),
                 height=int(page.rect.height * scale),
             )
-            for bbox, line_text, spans in _text_line_records(data):
-                x0, y0, x1, y1 = bbox
-                x0 = max(0.0, min(page.rect.width, x0))
-                y0 = max(0.0, min(page.rect.height, y0))
-                x1 = max(x0 + 1, min(page.rect.width, x1))
-                y1 = max(y0 + 1, min(page.rect.height, y1))
-                left = int(offset_x + x0 * scale)
-                top = int(offset_y + y0 * scale)
-                width = max(int((x1 - x0) * scale), int(Pt(4)))
-                height = max(int((y1 - y0) * scale * 1.25), int(Pt(8)))
-                shape = slide.shapes.add_textbox(left, top, width, height)
-                frame = shape.text_frame
-                frame.clear()
-                frame.margin_left = 0
-                frame.margin_right = 0
-                frame.margin_top = 0
-                frame.margin_bottom = 0
-                frame.word_wrap = False
-                frame.auto_size = MSO_AUTO_SIZE.TEXT_TO_FIT_SHAPE
-                frame.vertical_anchor = MSO_ANCHOR.MIDDLE
-                paragraph = frame.paragraphs[0]
-                for span_index, span in enumerate(spans):
-                    run = paragraph.runs[0] if span_index == 0 and paragraph.runs else paragraph.add_run()
-                    run.text = span.get("text", "")
-                    font = run.font
-                    font.name = span.get("font", "Arial")
-                    font.size = Pt(max(4, min(72, float(span.get("size", 10)) * scale / 12700)))
-                    flags = int(span.get("flags", 0))
-                    font.bold = bool(flags & 16)
-                    font.italic = bool(flags & 2)
-                    color_value = int(span.get("color", 0))
-                    font.color.rgb = pptx.dml.color.RGBColor(
-                        (color_value >> 16) & 0xFF,
-                        (color_value >> 8) & 0xFF,
-                        color_value & 0xFF,
-                    )
+            # Lines are regrouped into paragraphs and text boxes, with list
+            # markers turned into real PowerPoint bullets.
+            pptx_text.add_text_boxes(
+                slide, data, page.rect.width, page.rect.height, scale, offset_x, offset_y,
+                pptx_text.page_rules(page),
+            )
             if progress:
                 progress(int((file_index + (page_index + 1) / len(document_pdf)) / file_count * 100), f"Building editable slide {page_index + 1} of {source.name}")
         presentation.save(output_path)

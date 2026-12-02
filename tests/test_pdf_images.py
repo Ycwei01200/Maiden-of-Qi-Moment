@@ -215,3 +215,22 @@ def test_multiframe_images_are_rejected_without_dropping_frames(tmp_path: Path) 
     ):
         with pytest.raises(ValueError, match="multiple frames"):
             images.run(operation, [str(animated)], str(out), options)
+
+
+def test_compression_never_returns_a_larger_file(tmp_path: Path) -> None:
+    # A tiny, already optimal PNG and a text-only PDF cannot be made smaller.
+    png = tmp_path / "flat.png"
+    Image.new("RGB", (64, 64), "white").save(png, optimize=True, compress_level=9)
+    for level in ("high", "balanced", "strong"):
+        output = Path(images.run("image_compress", [str(png)], str(tmp_path / f"img_{level}"), {"level": level})[0])
+        assert output.stat().st_size <= png.stat().st_size
+
+    source = tmp_path / "text.pdf"
+    document = fitz.open()
+    document.new_page().insert_text((72, 72), "Only text", fontsize=12)
+    document.save(source, garbage=4, deflate=True)
+    document.close()
+    for level in ("high", "balanced", "strong"):
+        output = Path(pdf.run("pdf_compress", [str(source)], str(tmp_path / f"pdf_{level}"), {"level": level})[0])
+        assert output.stat().st_size <= source.stat().st_size
+        assert fitz.open(output).page_count == 1

@@ -1,83 +1,102 @@
 # Clockwork PDF
 
-版本 **0.1.1** 統一採用透明背景的聖誕角色圖示，顯示於系統匣、工作視窗、Windows 工作列、原生啟動器與工作頁左上角的 XII 徽章。Windows 捷徑與程式使用相同的 AppUserModelID，讓工作列圖示保持一致。
+在 Windows 11 上處理 PDF 和圖片的小工具。**所有檔案都在你的電腦上處理，不會上傳到網路。**
 
-Clockwork PDF 是 Windows 11 的本機文件工具。程式平時收在系統匣，登入 Windows 後會自動啟動；按住 Tab 800 毫秒會在滑鼠所在螢幕開啟羅馬數字工具輪盤，按住 Tab 並將游標移到工具上，放開 Tab 即可開啟工作頁。短按 Tab、Shift+Tab 與其他修飾鍵組合會交由原本的應用程式處理。
+## 怎麼用
 
-文件、圖片、設定與處理歷程都留在本機。程式不會上傳文件，也不會在執行時下載 OCR 語言資料或其他工具。
+1. 程式開機後會自己啟動，平常躲在右下角的系統匣。
+2. **按住 Tab 鍵約 1 秒**，滑鼠旁邊會跳出一個圓形工具選單。
+3. 繼續按著 Tab，把滑鼠移到想用的工具上。
+4. **放開 Tab**，就會打開那個工具。
 
-## 功能
+只是輕按 Tab（或 Shift+Tab 等組合鍵）不會跳出選單，原本的程式照常收到按鍵。
 
-| 類別 | 工具 |
+## 能做什麼
+
+| 想做的事 | 可用的工具 |
 | --- | --- |
-| PDF 轉檔 | PDF 轉可編輯 Word、PowerPoint、Excel；另提供明確標示的「每頁為圖片」PowerPoint 模式與文字擷取 Markdown |
-| 轉成 PDF | Microsoft Office 文件轉 PDF、圖片合併成 PDF |
-| PDF 圖片 | 將 PDF 頁面匯出為 PNG 或 JPG |
-| 壓縮 | PDF、圖片與 Office OOXML 壓縮，提供高畫質、均衡、較小檔案三種預設 |
-| 合併與分割 | 合併 PDF、分割 PDF、擷取頁面 |
-| 頁面整理 | 排序、旋轉、裁切、加入頁碼、刪除頁面 |
-| OCR | 建立可搜尋 PDF、擷取 OCR 文字 |
-| 標記與遮蔽 | 加入浮水印、圖片或簽名；加入永久遮蔽區域 |
-| 密碼保護 | 使用 AES-256 加密或移除 PDF 密碼 |
-| 圖片工具 | 調整尺寸、轉換格式、壓縮圖片 |
-| 進階 | 比較兩份 PDF 的可擷取文字、嘗試修復 PDF |
+| PDF 轉成別的檔案 | 轉 Word、PowerPoint、Excel（可編輯）；轉成每頁一張圖的 PowerPoint；擷取文字成 Markdown |
+| 別的檔案轉成 PDF | Word / Excel / PowerPoint 轉 PDF；多張圖片合併成 PDF |
+| PDF 轉圖片 | 每頁存成 PNG 或 JPG |
+| 讓檔案變小 | 壓縮 PDF、圖片、Office 檔，有「高畫質 / 均衡 / 較小檔案」三種選擇；壓不小時會保留原檔，不會越壓越大 |
+| 合併、分割 | 合併多個 PDF、拆開 PDF、抽出某幾頁 |
+| 整理頁面 | 調整順序、旋轉、裁切、加頁碼、刪除頁面 |
+| 掃描檔認字（OCR） | 讓掃描的 PDF 可以搜尋文字、把圖片裡的字抓出來 |
+| 蓋章與塗黑 | 加浮水印、圖片或簽名圖；把機密區域永久塗黑 |
+| 加密碼 | 幫 PDF 加上或移除密碼（AES-256） |
+| 圖片處理 | 改尺寸、換格式、壓縮 |
+| 其他 | 比對兩份 PDF 的文字差異、嘗試修復壞掉的 PDF |
 
-轉檔品質依來源文件而異。可編輯 PowerPoint 會重建文字與版面，圖片模式則將每頁轉成投影片圖片。Excel 匯出會盡力擷取文字與表格，複雜版面仍需人工檢查。OCR 可搜尋 PDF 會保留原始掃描影像，並加入可搜尋的文字圖層。簽名圖章是圖片，不是憑證式數位簽章。PDF/A 尚未提供；修復與 Markdown 輸出皆為最佳嘗試，不會重建複雜表格或原始版面。
+### 先知道這幾件事
 
-## 安裝與執行
+- **轉檔結果不一定和原檔一模一樣。** 版面越複雜（多欄、表格、特殊排版），越需要自己檢查一下。
+- 轉 Word 時，一般文字 PDF 會盡量還原段落、表格和底色框；掃描的 PDF 則改用 OCR 認字。
+- 「簽名」是貼上一張簽名圖片，**不是**有法律效力的數位憑證簽章。
+- 目前還不支援 PDF/A。「修復 PDF」和「轉 Markdown」是盡力而為，不保證還原原本的版面。
+- Office 轉 PDF 需要電腦裡已經裝好 Microsoft Word、Excel 或 PowerPoint。
 
-### Windows 11 使用者
+## 安裝
 
-使用 `ClockworkPDF-0.1.1-Windows.zip` 安裝時，不需要先安裝 Python 或系統管理員權限。Office 轉 PDF 需要電腦已安裝對應的 Microsoft Word、Excel 或 PowerPoint。
+不需要先裝 Python，也不需要系統管理員權限。
 
 1. 解壓縮 `ClockworkPDF-0.1.1-Windows.zip`。
-2. 閱讀 `QUICK_START.md`，然後執行 `Setup.exe`。
-3. 安裝完成後，程式會加入目前使用者的登入啟動，並收在系統匣。
+2. 看一下裡面的 `QUICK_START.md`，然後執行 `Setup.exe`。
+3. 裝好後程式會出現在系統匣，之後每次登入 Windows 都會自動啟動。
 
-安裝程式內含 CPython 3.13.17、Windows x64 相依套件與官方繁體中文、英文 OCR 語言資料。安裝過程可指定其他包含 `chi_tra` 與 `eng` 的語言資料資料夾；留白會使用程式內附資料。OCR 使用 PyMuPDF 本機引擎，不需另外安裝 Tesseract，也不會在執行期間下載資料。
+**解除安裝：** Windows「設定 → 應用程式」裡找到 Clockwork PDF 移除。你的設定和處理紀錄會保留。
 
-解除安裝可從 Windows「設定 → 應用程式」執行，使用者設定與處理歷程會保留。
+## OCR（掃描檔認字）
 
-來源封裝另提供 Windows PowerShell PyInstaller 安裝流程，適合開發者自行從原始碼建置。該流程需要 Python 3.11 以上版本與網路連線安裝套件：`Set-ExecutionPolicy -Scope Process Bypass`，再執行 `scripts\install_windows.ps1`。
-
-### 開發與預覽
-
-```powershell
-python -m pip install -r requirements-dev.txt
-python -m clockwork_pdf --diagnose
-python -m clockwork_pdf --preview
-python -m pytest
-```
-
-`--preview` 會顯示輪盤；`--preview --category pages` 可直接預覽指定工作頁。Windows 常駐模式不會在啟動時顯示主視窗。
-
-## OCR 設定
-
-OCR 完全在本機執行。PyMuPDF 套件提供 OCR 引擎，程式內附繁體中文與英文 `.traineddata` 語言資料，預設語言是 `chi_tra+eng`。要使用其他語言資料，可在安裝時指定資料夾，或設定：
+- 內建**繁體中文和英文**，裝好就能用，不用另外下載任何東西。
+- 想用其他語言：安裝時可以指定放語言資料的資料夾，或之後用下面的方式設定，再用診斷指令確認有沒有讀到：
 
 ```powershell
 $env:CLOCKWORK_TESSDATA = 'D:\OCR\tessdata'
 python -m clockwork_pdf --diagnose
 ```
 
-診斷會檢查 chi_tra 與 eng 語言資料。預設語言資料來源與授權資訊見 `clockwork_pdf/resources/tessdata/PROVENANCE.md`。
+語言資料的來源與授權寫在 `clockwork_pdf/resources/tessdata/PROVENANCE.md`。
 
-## 依賴與支援範圍
+---
 
-- Qt 介面使用較小的 PySide6 Essentials；PDF 與圖片操作使用 PyMuPDF、Pillow；Office 可編輯匯出使用 python-docx、python-pptx、openpyxl。
-- Office 文件轉 PDF 使用 Windows COM 自動化與已安裝的 Microsoft Office。
-- 所有輸出會寫入使用者指定的資料夾並使用不覆寫來源的檔名。
-- 此版本不提供 PDF/A；不支援的操作會回報錯誤，不會以近似格式冒充成功。
+## 給開發者
 
-## 建置腳本
+### 在自己電腦上跑起來
 
-- `scripts/build_nsis.py` 與 `installer/clockwork_pdf.nsi`：在 Linux x64 或 Windows 建置含 CPython embeddable runtime 與鎖定 Windows wheels 的 per-user Windows 安裝程式；需要 NSIS 3.x 與建置時網路。建置器會驗證 CPython runtime 的 SHA-256，並產生安裝程式與來源封裝資訊清單。
-- `scripts/package_release.py`：將安裝程式、快速開始說明與建置資訊清單封裝成版本化 Windows ZIP，並為安裝程式、兩個 ZIP 產生 SHA-256 清單。
-- `scripts/build_windows.ps1`：建立 Windows one-file 執行檔、執行自動測試、產生來源 ZIP；找到 Inno Setup 6.1 以上版本時會編譯原生安裝程式。
-- `scripts/install_windows.ps1`：建立並安裝目前使用者版本，設定登入啟動與選用的 OCR 路徑。
-- `scripts/uninstall_windows.ps1`：移除程式與捷徑；使用者資料預設保留。
-- `installer/clockwork_pdf.iss`：Inno Setup 安裝程式規格。
+需要 Python 3.11 以上。
 
-## 驗證狀態
+```powershell
+python -m pip install -r requirements-dev.txt
+python -m clockwork_pdf --diagnose   # 檢查環境和 OCR 語言資料
+python -m clockwork_pdf --preview    # 直接顯示工具選單
+python -m pytest                     # 跑自動測試
+```
 
-0.1.1 程式碼凍結後，自動測試為 **62 passed**，涵蓋 PDF、圖片、OCR、UI、品牌資源與 hook 狀態邏輯。安裝程式會在建置時檢查封裝清單與雜湊；此工作區是 Linux，無法執行 Windows 安裝程式，也無法驗證 Microsoft Office COM、全域鍵盤 hook、多螢幕或登入啟動。請在 Windows 11 實機完成最終驗收。
+`--preview --category pages` 可以直接打開某一個工具頁。
+
+### 用到的套件
+
+| 用途 | 套件 |
+| --- | --- |
+| 視窗介面 | PySide6 Essentials |
+| PDF 與圖片處理、OCR | PyMuPDF、Pillow |
+| 轉 Word（還原版面） | pdf2docx、python-docx |
+| 轉 PowerPoint、Excel | python-pptx、openpyxl |
+| Office 轉 PDF | Windows COM 自動化（呼叫已安裝的 Microsoft Office） |
+
+輸出檔一律存到你指定的資料夾，檔名不會蓋掉原檔。
+
+### 打包與安裝腳本
+
+| 檔案 | 做什麼 |
+| --- | --- |
+| `scripts/install_windows.ps1` | 從原始碼裝到自己電腦（需要網路下載套件）。先執行 `Set-ExecutionPolicy -Scope Process Bypass` |
+| `scripts/uninstall_windows.ps1` | 移除程式和捷徑，預設保留使用者資料 |
+| `scripts/build_windows.ps1` | 打包成單一 `.exe`、跑測試、產生原始碼 ZIP；有 Inno Setup 6.1+ 時也會做安裝程式 |
+| `scripts/build_nsis.py` + `installer/clockwork_pdf.nsi` | 做內含 Python 的 Windows 安裝程式（需要 NSIS 3.x 與網路），會檢查 Python 檔案的雜湊值 |
+| `scripts/package_release.py` | 把安裝程式和說明打包成發佈用 ZIP，並附 SHA-256 檢查碼 |
+| `installer/clockwork_pdf.iss` | Inno Setup 安裝程式設定 |
+
+### 還沒自動測到的部分
+
+自動測試涵蓋 PDF、圖片、OCR、介面和按鍵判斷邏輯。以下需要在 Windows 11 實機手動確認：Office 轉 PDF、全域 Tab 鍵偵測、多螢幕、開機自動啟動、安裝程式本身。

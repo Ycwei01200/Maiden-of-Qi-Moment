@@ -12,6 +12,7 @@ import difflib
 from io import BytesIO
 import math
 from pathlib import Path
+import shutil
 from typing import Iterator
 
 import fitz
@@ -387,22 +388,28 @@ def _compress(inputs: list[str], output_dir: Path, options: dict, progress: Prog
                 skipped += 1
             _notify(progress, round(image_index * 70 / max(1, len(image_references))), f"Processed embedded image {image_index} of {len(image_references)}")
 
-        saved = _save_pdf(
-            document,
-            output_dir,
-            f"{path.stem}_compressed_{level}.pdf",
-            garbage=4,
-            clean=1,
-            deflate=True,
-            deflate_images=True,
-            deflate_fonts=True,
-            encryption=fitz.PDF_ENCRYPT_KEEP,
-        )
-    result_size = Path(saved).stat().st_size
-    if result_size < original_size:
-        _notify(progress, 100, f"Recompressed {recompressed} embedded image(s); reduced file by {original_size - result_size:,} bytes ({skipped} image(s) preserved)")
+        kept_original = False
+        with _output_slot(output_dir, f"{path.stem}_compressed_{level}.pdf") as (temp_path, final_path):
+            document.save(
+                str(temp_path),
+                garbage=4,
+                clean=1,
+                deflate=True,
+                deflate_images=True,
+                deflate_fonts=True,
+                encryption=fitz.PDF_ENCRYPT_KEEP,
+            )
+            # A PDF that is already well optimized can grow when rewritten;
+            # never hand back a "compressed" file larger than its source.
+            if temp_path.stat().st_size >= original_size:
+                shutil.copyfile(path, temp_path)
+                kept_original = True
+        saved = str(final_path.resolve())
+    if kept_original:
+        _notify(progress, 100, "The PDF is already as small as this preset can make it; the original content was kept unchanged")
     else:
-        _notify(progress, 100, f"Recompressed {recompressed} embedded image(s); size changed by {result_size - original_size:+,} bytes ({skipped} image(s) preserved)")
+        result_size = Path(saved).stat().st_size
+        _notify(progress, 100, f"Recompressed {recompressed} embedded image(s); reduced file by {original_size - result_size:,} bytes ({skipped} image(s) preserved)")
     return [saved]
 
 

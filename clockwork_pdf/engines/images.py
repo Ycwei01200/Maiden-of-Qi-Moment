@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from io import BytesIO
 from pathlib import Path
+import shutil
 
 import fitz
 from PIL import Image, ImageOps
@@ -99,8 +100,8 @@ def _save_image(image: Image.Image, path: Path, image_format: str, *, quality: i
     elif image_format == "WEBP":
         save_options.update(quality=quality, method=6)
     elif image_format == "PNG":
-        # PNG is lossless; quality controls compression effort, not image fidelity.
-        save_options.update(optimize=True, compress_level=round((100 - quality) * 9 / 99))
+        # PNG is lossless, so the strongest compression never costs fidelity.
+        save_options.update(optimize=True, compress_level=9)
     elif image_format == "TIFF":
         save_options.update(compression="tiff_deflate")
     icc_profile = image.info.get("icc_profile")
@@ -215,15 +216,23 @@ def _image_compress(inputs: list[str], output_dir: Path, options: dict, progress
                 if image_format not in {"JPEG", "PNG", "WEBP", "TIFF", "BMP"}:
                     raise ValueError(f"Compression is not supported for {image_format or path.suffix} files; no frames were changed.")
                 output_image = _image_for_format(image, image_format)
+                resized = False
                 if max_dimension and max(output_image.size) > max_dimension:
+                    resized = True
                     ratio = max_dimension / max(output_image.size)
                     size = (max(1, round(output_image.width * ratio)), max(1, round(output_image.height * ratio)))
                     output_image = output_image.resize(size, Image.Resampling.LANCZOS)
                 name = f"{path.stem}_compressed{path.suffix.lower()}"
                 with _output_slot(output_dir, name) as (temp_path, final_path):
                     _save_image(output_image, temp_path, image_format, quality=quality)
+                    # Re-encoding an already optimized image can make it larger;
+                    # at the same pixel size the original is then the better result.
+                    kept_original = not resized and temp_path.stat().st_size >= path.stat().st_size
+                    if kept_original:
+                        shutil.copyfile(path, temp_path)
                 outputs.append(str(final_path.resolve()))
-            _notify(progress, round((index + 1) * 90 / len(paths)), f"Compressed {path.name}")
+            message = f"{path.name} is already as small as this preset can make it; kept the original" if kept_original else f"Compressed {path.name}"
+            _notify(progress, round((index + 1) * 90 / len(paths)), message)
     except Exception:
         for output in outputs:
             Path(output).unlink(missing_ok=True)

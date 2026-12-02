@@ -121,6 +121,7 @@ def test_docx_falls_back_to_rendered_picture_when_stream_cannot_embed(tmp_path: 
         return original(doc, image_bytes, width_emu, emu_type)
 
     monkeypatch.setattr(office, "_add_docx_picture", flaky)
+    monkeypatch.setattr(office, "_layout_converter", lambda: None)  # exercise the plain extraction path
     output = office.run("pdf_to_docx", [str(source)], str(tmp_path / "out"), {"ocr_scanned_pages": False})[0]
     from docx import Document
 

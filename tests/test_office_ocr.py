@@ -58,9 +58,11 @@ def test_editable_pdf_exports_preserve_every_page(tmp_path: Path) -> None:
     from docx import Document
 
     word_document = Document(docx_path)
-    paragraphs = [paragraph.text for paragraph in word_document.paragraphs]
-    assert "Clockwork editable export sample" in paragraphs
-    assert "Landscape second page" in paragraphs
+    # The layout rebuild may join neighbouring lines into one paragraph.
+    word_text = " ".join(paragraph.text for paragraph in word_document.paragraphs)
+    assert "Clockwork editable export sample" in word_text
+    assert "First page line two" in word_text
+    assert "Landscape second page" in word_text
     assert len(word_document.inline_shapes) == 1
 
     pptx_path = Path(office.run("pdf_to_pptx", [str(source)], str(output_dir), {"ocr_scanned_pages": False})[0])
